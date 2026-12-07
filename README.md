@@ -1,10 +1,10 @@
-# AEGIS: Adaptive Energy-Gated Idle Subsystem (v0.2)
+# AEGIS: Adaptive Energy-Gated Idle Subsystem (v0.3)
 
 [![Kernel](https://img.shields.io/badge/Kernel-GKI%205.10%2B-blue.svg)](https://android.googlesource.com/kernel/common/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64%20%2F%20aarch64-green.svg)]()
 [![Rating](https://img.shields.io/badge/Governor%20Rating-25%20(Default)-orange.svg)]()
 [![Standby Profile](https://img.shields.io/badge/Standby%20Profile-Deep%20Efficiency-brightgreen.svg)]()
-[![Release](https://img.shields.io/badge/Version-v0.2%20Stable-cyan.svg)](https://github.com/Steambot12/aegis-cpuidle)
+[![Release](https://img.shields.io/badge/Version-v0.3%20Stable-cyan.svg)](https://github.com/Steambot12/aegis-cpuidle)
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Author](https://img.shields.io/badge/Author-Steambot12-purple.svg)](https://github.com/Steambot12)
 
@@ -14,13 +14,13 @@
 
 **AEGIS** (*Adaptive Energy-Gated Idle Subsystem*) is a deterministic, energy-ledger `cpuidle` governor engineered specifically for modern ARM64 multi-core mobile architectures (Android GKI 5.10+ / ACK 5.15+).
 
-Rather than relying on speculative runqueue load heuristics or historical duration averages that easily get derailed by background messaging daemons, AEGIS regulates hardware idle state transitions through an **adaptive energy ledger**. By eliminating shallow WFI trapping, bounding state debt against thrashing, and safely managing the local scheduler tick, AEGIS ensures mobile SoCs spend maximum time in deep low-power sleep states, while returning to deep sleep in **less than 3 seconds** following push notifications or network bursts.
+Rather than relying on speculative runqueue load heuristics or historical duration averages that easily get derailed by background messaging daemons, AEGIS regulates hardware idle state transitions through an **adaptive energy ledger** paired with **utilization-aware idle gating**. By eliminating shallow WFI trapping, bounding state debt cleanly against thrashing, protecting active render bursts in warm-cache shallow states without forcing unnecessary periodic ticks, and safely managing the local scheduler tick, AEGIS ensures mobile SoCs spend maximum time in deep low-power sleep states, while returning to deep sleep in **less than 3 seconds** following push notifications or network bursts.
 
 ---
 
 ## Table of Contents
 1. [The Problem with Conventional Governors](#the-problem-with-conventional-governors)
-2. [What's New in v0.2](#whats-new-in-v02)
+2. [What's New in v0.3](#whats-new-in-v03)
 3. [Core Architecture & Innovations](#core-architecture--innovations)
 4. [Empirical Telemetry & Benchmarks](#empirical-telemetry--benchmarks)
 5. [Mathematical Formulation](#mathematical-formulation)
@@ -42,16 +42,20 @@ Under traditional governors like `menu` and `teo`:
 
 ---
 
-## What's New in v0.2
+## What's New in v0.3
 
-AEGIS v0.2 brings significant architectural refinements to eliminate shallow-state trapping, bound debt inflation, and preserve local timer reliability:
+AEGIS v0.3 builds on v0.2's bounded energy-ledger foundation with utilization-aware render protection, clean tick-stop separation, and hardened ledger/sysfs behavior:
 
-* **Anti-Thrashing Debt Ceiling:** The maximum accumulated debt per state in `aegis_reflect()` is strictly capped at `1.5 * target_residency` with a hardware break-even floor at `1.0 * target_residency`. Bursty interrupt storms can no longer inflate debt indefinitely, while shallow below-break-even entries are prevented.
-* **Calibrated Energy Gate & Entry Pay:** Entry pay in `aegis_select()` is bounded within `[1.0 * target_residency, 1.5 * target_residency]` under disturbed conditions (and locked cleanly at `1.0 * target_residency` under standby deep affinity). Cores settle safely in State 0 WFI during interrupt storms rather than thrashing costly PSCI power collapse cycles.
-* **Tick Stop Contract Safety:** The scheduler tick remains stopped across long idle sleep windows (`>= TICK_NSEC`) and whenever `tick_nohz_tick_stopped()` is already true. `*stop_tick = false` and `delta_tick` clamping trigger only for polling states or sub-tick sleep windows (`< TICK_NSEC`) with an active tick, preventing 300Hz periodic tick wakeups during idle.
-* **Accelerated Quiet Window (100ms):** Early-wake penalty decay is tuned to 100ms (`AEGIS_RECOVERY_TIME_NS`). Calmness auto-restores to nominal baseline and inflated debts decay back smoothly.
-* **Standby Deep Affinity (< 3.0s Re-Deep):** The deep affinity sleep threshold (`AEGIS_LONG_SLEEP_NS`) is calibrated at 25ms, filtering active UI frame pauses while letting true standby wake bursts return directly to deep sleep.
-* **State 0 Anti-Trap:** When a core is constrained to State 0 (WFI) but realized residency outlives half of State 1's target residency, State 1 debt is trimmed and calmness boosted to break shallow idle loops.
+* **Utilization-Aware Idle Gating (`util_threshold`):** Tracks per-CPU utilization against `arch_scale_cpu_capacity(cpu) >> 3` (`sched_cpu_util(cpu)`). When a core is actively utilized (such as inter-frame gaps in 120fps workloads), `deep_affinity` is cleared and AEGIS steps down to a shallower low-latency state (`<= target_residency >> 1`) to preserve warm caches and avoid collapse-exit jitter.
+* **Decoupled Tick Stop Horizon (`timer_ns`):** Preserves the real next-timer horizon (`timer_ns`) separately from utilization-based state capping so PELT decay after a burst stops does not leave the 300Hz scheduler tick running unnecessarily while the next timer is distant.
+* **Hardened Standby Deep Affinity:** Anchors the 5-second `deep_affinity` window to `last_long_wake_ns` (updated only on sustained `>= 25ms` sleeps rather than every short wakeup) and revokes `deep_affinity` immediately upon severe misses (`measured < debt >> 2`).
+* **Headroom-Scaled Debt Ceiling:** Replaces the fixed `1.5x` upper cap with `aegis_state_max_debt()` (`max(base + base * headroom / 1000, 1.5 * base)`), so raising `/sys/devices/system/cpu/aegis/headroom` up to `2000` (`3.0x`) takes full effect in both `aegis_select()` and `aegis_reflect()`.
+* **Complete Penalty Recovery & Aborted-Entry Guard:** Keeps `last_miss_ns` armed until both `calm` restores to `AEGIS_COLD_CALM` and every state's `debt[i]` finishes decaying to `target_residency_ns`; skips ledger penalties on hardware-aborted entries (`measured == 0` when `index > 0`), checks index bounds in `aegis_reflect()`, and preserves `headroom=0` across CPU hotplug cycles.
+* **Per-Online-CPU Sysfs Visibility:** `calm` and `debt` expose values across all online CPUs (`cpu0..N`) rather than `cpu0` alone.
+
+### Previous v0.2 Highlights
+* **Anti-Thrashing Debt Ceiling & Entry Pay:** Bounded entry pay and debt anchored at `1.0 * target_residency` break-even floor.
+* **Accelerated Quiet Window (100ms) & State 0 Anti-Trap:** 100ms penalty decay window (`AEGIS_RECOVERY_TIME_NS`), `25ms` long-sleep calibration, and State 1 debt trimming when WFI residency outlives half of State 1's target residency.
 
 ---
 
@@ -80,7 +84,8 @@ AEGIS v0.2 brings significant architectural refinements to eliminate shallow-sta
 Each idle state `i >= 1` holds an adaptive debt `D[i]` initialized at its Device Tree target residency. Entry into state `i` is priced as:
 
 ```text
-pay(i) = clamp((D[i] * charge_scale) >> 20, 1.0 * target_residency, 1.5 * target_residency)
+hi(i)  = max(target_residency + target_residency * headroom / 1000, 1.5 * target_residency)
+pay(i) = clamp((D[i] * charge_scale) >> 20, target_residency, hi(i))
 ```
 
 * `C ∈ [0, 1]` represents per-CPU **Calmness** (tracked in Q12.20 fixed-point).
@@ -125,19 +130,19 @@ All calculations execute in integer arithmetic using **Q12.20 fixed-point format
 
 ```text
 Fixed Point Constant:  ONE = 1 << 20 = 1,048,576
+Max State Debt (hi):   max(target_residency + (target_residency * headroom) / 1000, 1.5 * target_residency)
 Headroom Scale:        charge_scale = ONE + ((headroom * (ONE - calm)) >> 20)
-Entry Pay:             pay(i) = clamp((debt[i] * charge_scale) >> 20, target_residency, 1.5 * target_residency)
-                       [Set to 1.0 * target_residency under Standby Deep Affinity]
+Entry Pay:             pay(i) = clamp((debt[i] * charge_scale) >> 20, target_residency, hi)
+                       [Set to 1.0 * target_residency under active Standby Deep Affinity]
 
 Debt Ratchet (Reflect):
   - Target Hit (Residency >= debt):    debt = max(debt - (debt >> 4), target_residency)
-  - Ordinary Miss (>= debt / 4):       debt = min(debt + (debt >> 2), 1.5 * target_residency)
-  - Catastrophic Miss (< debt / 4):    debt = min(debt + (debt >> 2), 1.5 * target_residency)
+  - Ordinary Miss (>= debt / 4):       debt = min(debt + (debt >> 2), hi)
+  - Severe Miss (< debt / 4):          debt = min(debt + (debt >> 2), hi), deep_affinity = false
 
 Calmness Dynamics:
   - Hit:                               calm = min(calm + ((ONE - calm) >> 2), ONE)
-  - Catastrophic (Standard):           calm = max(calm - (calm >> 2), ONE >> 2)
-  - Catastrophic (Deep Affinity):      calm = max(calm - (calm >> 3), ONE >> 1)
+  - Severe Miss (< debt / 4):          calm = max(calm - (calm >> 2), ONE >> 2)
 ```
 
 ---
@@ -150,13 +155,15 @@ The patch series is structured sequentially for easy application:
 
 1. **`0001-cpuidle-aegis-v0.1.patch`**: Standalone introduction of AEGIS (`aegis.c`, `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/Makefile`) without touching board defconfigs.
 2. **`0002-cpuidle-aegis-v0.2.patch`**: Updated v0.2 revision (`aegis.c` bounded pay/debt `[1.0x, 1.5x]`, safe tick stop contract, 100ms recovery, 25ms standby affinity).
+3. **`0003-cpuidle-aegis-v0.3.patch`**: Updated v0.3 revision (`util_threshold` render protection, decoupled `timer_ns` tick-stop horizon, `last_long_wake_ns`-anchored & miss-revoked `deep_affinity`, headroom-scaled debt ceiling, full decay completion, aborted-entry guard, hotplug `headroom=0` retention, and per-online-CPU sysfs metrics).
 
-Apply both patches sequentially to your kernel source:
+Apply the patch series sequentially to your kernel source:
 
 ```bash
 cd /path/to/kernel/common
 git am /path/to/aegis-cpuidle/patches/0001-cpuidle-aegis-v0.1.patch
 git am /path/to/aegis-cpuidle/patches/0002-cpuidle-aegis-v0.2.patch
+git am /path/to/aegis-cpuidle/patches/0003-cpuidle-aegis-v0.3.patch
 ```
 
 Then enable AEGIS in `arch/arm64/configs/gki_defconfig`:
@@ -208,10 +215,10 @@ AEGIS exposes runtime metrics and tunables in `/sys/devices/system/cpu/aegis/`:
 
 | Sysfs Node | Permissions | Description |
 | :--- | :---: | :--- |
-| `version` | `r--r--r--` | Governor version string (`0.2`). |
+| `version` | `r--r--r--` | Governor version string (`0.3`). |
 | `stats` | `r--r--r--` | Global telemetry: selects, WFI settles, misses, deep entries, deep affinity hits, cumulative residency. |
-| `calm` | `r--r--r--` | Current tranquility index of CPU0 in permille (`0` = disturbed, `1000` = calm). |
-| `debt` | `r--r--r--` | Realized energy break-even debt per state (in microseconds). |
+| `calm` | `r--r--r--` | Per-online-CPU tranquility index in permille (`cpuN: 0..1000`). |
+| `debt` | `r--r--r--` | Per-online-CPU realized energy break-even debt per state (in microseconds). |
 | `headroom` | `rw-r--r--` | Headroom penalty multiplier in thousandths (default: `500`, max: `2000`). |
 | `reset` | `-w-------` | Write `echo all > reset` to reset energy ledgers safely across all cores. |
 

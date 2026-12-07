@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * aegis.c - AEGIS: Adaptive Energy-Gated Idle Subsystem (v0.2)
+ * aegis.c - AEGIS: Adaptive Energy-Gated Idle Subsystem (v0.3)
  *
  * Author: Steambot12 <wilfridus.it@gmail.com>
  *
- * Energy-ledger cpuidle governor gating deep idle states on paid residency.
+ * Energy-ledger cpuidle governor gating deep idle states on paid residency,
+ * with utilization-aware latency protection during active render bursts.
  * Integer math, Q12.20 fixed-point; select & reflect run IRQ-disabled.
  */
 
@@ -19,12 +20,14 @@
 #include <linux/ktime.h>
 #include <linux/percpu.h>
 #include <linux/pm_qos.h>
+#include <linux/sched/cpufreq.h>
+#include <linux/sched/topology.h>
 #include <linux/sysfs.h>
 #include <linux/tick.h>
 #include <linux/timekeeping.h>
 #include <linux/types.h>
 
-#define AEGIS_VERSION			"0.2"
+#define AEGIS_VERSION			"0.3"
 
 #define AEGIS_SHIFT			20
 #define AEGIS_ONE			(1 << AEGIS_SHIFT)
@@ -56,15 +59,26 @@ struct aegis_cpu_data {
 	s64	debt[CPUIDLE_STATE_MAX];
 	u32	calm;
 	u64	last_wake_ns;
+	u64	last_long_wake_ns;
 	u64	last_miss_ns;
 	bool	deep_affinity;
 	unsigned int headroom_millths;
+	unsigned long util_threshold;
 	bool	initialized;
 	bool	reset_pending;
 	struct aegis_stats stats;
 };
 
 static DEFINE_PER_CPU(struct aegis_cpu_data, aegis_data);
+
+static s64 aegis_state_max_debt(const struct cpuidle_state *st,
+				unsigned int headroom_millths)
+{
+	s64 base = max_t(s64, (s64)st->target_residency_ns, 1);
+	s64 cap = base + (base * (s64)headroom_millths) / 1000;
+
+	return max(cap, base * 3 / 2);
+}
 
 static void aegis_reset_ledger(struct aegis_cpu_data *d,
 			       struct cpuidle_driver *drv)
@@ -77,6 +91,7 @@ static void aegis_reset_ledger(struct aegis_cpu_data *d,
 	d->debt[0] = 0;
 	d->calm = AEGIS_COLD_CALM;
 	d->last_wake_ns = 0;
+	d->last_long_wake_ns = 0;
 	d->last_miss_ns = 0;
 	d->deep_affinity = false;
 }
@@ -85,6 +100,7 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
 				  struct cpuidle_driver *drv,
 				  u64 now_ns)
 {
+	bool any_debt = false;
 	u64 elapsed;
 	int i;
 
@@ -103,14 +119,52 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
 		s64 base = drv->states[i].target_residency_ns;
 		if (d->debt[i] > base) {
 			s64 excess = d->debt[i] - base;
-			d->debt[i] -= (excess >> 1);
+			d->debt[i] -= max_t(s64, excess >> 1, 1);
+			if (d->debt[i] > base)
+				any_debt = true;
 		}
 	}
 
-	if (d->calm >= AEGIS_COLD_CALM)
+	if (d->calm >= AEGIS_COLD_CALM && !any_debt)
 		d->last_miss_ns = 0;
 	else
 		d->last_miss_ns = now_ns;
+}
+
+static bool aegis_cpu_is_utilized(int cpu, const struct aegis_cpu_data *d)
+{
+	return d->util_threshold ? sched_cpu_util(cpu) > d->util_threshold : false;
+}
+
+static bool aegis_state_usable(struct cpuidle_driver *drv,
+			       struct cpuidle_device *dev,
+			       int idx, s64 latency_req)
+{
+	const struct cpuidle_state *st = &drv->states[idx];
+
+	if (dev->states_usage[idx].disable)
+		return false;
+	if (st->flags & (CPUIDLE_FLAG_POLLING | CPUIDLE_FLAG_UNUSABLE))
+		return false;
+	if (st->exit_latency_ns > (u64)latency_req)
+		return false;
+	return true;
+}
+
+static int aegis_find_shallower_state(struct cpuidle_driver *drv,
+				      struct cpuidle_device *dev,
+				      int state_idx, u64 max_residency_ns,
+				      s64 latency_req)
+{
+	int i;
+
+	for (i = state_idx - 1; i >= 1; i--) {
+		if (!aegis_state_usable(drv, dev, i, latency_req))
+			continue;
+		if (drv->states[i].target_residency_ns <= max_residency_ns)
+			return i;
+	}
+	return 0;
 }
 
 static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
@@ -120,10 +174,10 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	ktime_t delta_tick;
 	s64 headroom, charge_scale, pay;
 	s64 window_s64;
-	u64 window_ns, now_ns;
+	u64 window_ns, timer_ns, now_ns;
 	int i, idx = 0;
 	s64 latency_req;
-	bool in_deep_affinity;
+	bool in_deep_affinity, utilized;
 
 	if (unlikely(!d->initialized || drv->state_count <= 1)) {
 		*stop_tick = false;
@@ -144,11 +198,15 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 
 	window_s64 = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
 	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
+	timer_ns = window_ns;
+	utilized = aegis_cpu_is_utilized(dev->cpu, d);
 
-	in_deep_affinity = d->deep_affinity &&
-			   (now_ns - d->last_wake_ns < AEGIS_DEEP_AFFINITY_NS);
-	if (!in_deep_affinity && d->deep_affinity &&
-	    (now_ns - d->last_wake_ns >= AEGIS_DEEP_AFFINITY_NS))
+	if (utilized)
+		d->deep_affinity = false;
+
+	in_deep_affinity = !utilized && d->deep_affinity &&
+			   (now_ns - d->last_long_wake_ns < AEGIS_DEEP_AFFINITY_NS);
+	if (d->deep_affinity && !in_deep_affinity)
 		d->deep_affinity = false;
 
 	if (in_deep_affinity) {
@@ -165,13 +223,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	for (i = min_t(int, drv->state_count - 1, CPUIDLE_STATE_MAX - 1); i >= 1; i--) {
 		const struct cpuidle_state *st = &drv->states[i];
 
-		if (dev->states_usage[i].disable)
-			continue;
-		if (st->flags & CPUIDLE_FLAG_POLLING)
-			continue;
-		if (st->flags & CPUIDLE_FLAG_UNUSABLE)
-			continue;
-		if (st->exit_latency_ns > (u64)latency_req)
+		if (!aegis_state_usable(drv, dev, i, latency_req))
 			continue;
 
 		if (in_deep_affinity) {
@@ -179,7 +231,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		} else {
 			pay = ((s64)d->debt[i] * charge_scale) >> AEGIS_SHIFT;
 			pay = clamp_t(s64, pay, (s64)st->target_residency_ns,
-				      (s64)st->target_residency_ns * 3 / 2);
+				      aegis_state_max_debt(st, d->headroom_millths));
 		}
 
 		if ((s64)window_ns < pay)
@@ -190,28 +242,33 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	}
 
 	/*
+	 * Avoid deep power-collapse states on actively utilized CPUs so
+	 * inter-frame sleeps (e.g. 120fps render gaps) retain warm caches
+	 * and low wakeup latency, without overriding the real timer horizon
+	 * used to stop the scheduler tick.
+	 */
+	if (idx > 0 && utilized) {
+		u64 span_ns = drv->states[idx].target_residency_ns >> 1;
+
+		idx = aegis_find_shallower_state(drv, dev, idx, span_ns, latency_req);
+	}
+
+	/*
 	 * Keep the scheduler tick stopped unless the selected state polls or
-	 * the expected sleep window is shorter than one tick while the tick
-	 * is still running. Clearing *stop_tick blindly on shallow or
-	 * non-TIMER_STOP states wakes idle CPUs every HZ tick.
+	 * the real next-timer window is shorter than one tick while the tick
+	 * is still running.
 	 */
 	if (((drv->states[idx].flags & CPUIDLE_FLAG_POLLING) ||
-	     window_ns < TICK_NSEC) && !tick_nohz_tick_stopped()) {
+	     timer_ns < TICK_NSEC) && !tick_nohz_tick_stopped()) {
 		*stop_tick = false;
 
-		if (delta_tick <= 0) {
+		if (delta_tick <= 0)
 			idx = 0;
-		} else {
-			while (idx > 0 &&
-			       drv->states[idx].target_residency_ns > (u64)delta_tick) {
-				idx--;
-				while (idx > 0 && (dev->states_usage[idx].disable ||
-				       (drv->states[idx].flags & CPUIDLE_FLAG_POLLING) ||
-				       (drv->states[idx].flags & CPUIDLE_FLAG_UNUSABLE) ||
-				       drv->states[idx].exit_latency_ns > (u64)latency_req))
-					idx--;
-			}
-		}
+		else if (idx > 0 &&
+			 drv->states[idx].target_residency_ns > (u64)delta_tick)
+			idx = aegis_find_shallower_state(drv, dev, idx,
+							 (u64)delta_tick,
+							 latency_req);
 	}
 
 	if (!idx)
@@ -233,7 +290,8 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 
 	dev->last_state_idx = index;
 
-	if (unlikely(!drv || !d->initialized))
+	if (unlikely(!drv || !d->initialized || index < 0 ||
+		     index >= drv->state_count || index >= CPUIDLE_STATE_MAX))
 		return;
 
 	now_ns = ktime_get_mono_fast_ns();
@@ -242,6 +300,7 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 
 	if (index >= 1 && measured >= AEGIS_LONG_SLEEP_NS) {
 		d->deep_affinity = true;
+		d->last_long_wake_ns = now_ns;
 		d->calm = AEGIS_ONE;
 	}
 
@@ -257,12 +316,13 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 		return;
 	}
 
-	if (index >= drv->state_count || index >= CPUIDLE_STATE_MAX)
+	/* Aborted entry before sleep began: don't penalize the ledger. */
+	if (!measured)
 		return;
 
 	debt = d->debt[index];
 	lo = max_t(s64, (s64)drv->states[index].target_residency_ns, 1);
-	hi = max_t(s64, (s64)drv->states[index].target_residency_ns * 3 / 2, lo);
+	hi = aegis_state_max_debt(&drv->states[index], d->headroom_millths);
 
 	if ((s64)measured >= debt) {
 		next = debt - (debt >> AEGIS_DEBT_SHRINK_SHIFT);
@@ -273,12 +333,9 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 	} else if ((s64)measured < (debt >> AEGIS_DEAD_SHIFT)) {
 		d->last_miss_ns = now_ns;
 		d->stats.misses++;
+		d->deep_affinity = false;
 		d->debt[index] = min_t(s64, debt + (debt >> 2), hi);
-
-		if (d->deep_affinity)
-			d->calm = max_t(u32, d->calm - (d->calm >> 3), AEGIS_ONE >> 1);
-		else
-			d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
+		d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
 	} else {
 		next = debt + (debt >> AEGIS_DEBT_GROW_SHIFT);
 		d->debt[index] = min_t(s64, next, hi);
@@ -294,12 +351,14 @@ static int aegis_enable_device(struct cpuidle_driver *drv,
 	struct aegis_cpu_data *d = per_cpu_ptr(&aegis_data, dev->cpu);
 	struct aegis_stats stats = d->stats;
 	unsigned int headroom = d->headroom_millths;
+	bool was_init = d->initialized;
 
 	memset(d, 0, sizeof(*d));
 	d->stats = stats;
-	d->headroom_millths = headroom ? headroom : AEGIS_DEFAULT_HEADROOM_MILLTHS;
+	d->headroom_millths = was_init ? headroom : AEGIS_DEFAULT_HEADROOM_MILLTHS;
 
 	aegis_reset_ledger(d, drv);
+	d->util_threshold = arch_scale_cpu_capacity(dev->cpu) >> 3;
 	d->initialized = true;
 
 	return 0;
@@ -346,44 +405,43 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 static ssize_t calm_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
 {
-	int cpu = cpumask_first(cpu_online_mask);
-	struct aegis_cpu_data *d;
+	int cpu, len = 0;
 
-	if (cpu >= nr_cpu_ids)
-		return sysfs_emit(buf, "0\n");
+	for_each_online_cpu(cpu) {
+		struct aegis_cpu_data *d = per_cpu_ptr(&aegis_data, cpu);
 
-	d = per_cpu_ptr(&aegis_data, cpu);
-	return sysfs_emit(buf, "%u\n",
-			  (unsigned int)((u64)d->calm * 1000 >> AEGIS_SHIFT));
+		len += sysfs_emit_at(buf, len, "cpu%d: %u\n", cpu,
+				     (unsigned int)((u64)d->calm * 1000 >> AEGIS_SHIFT));
+	}
+
+	return len ? len : sysfs_emit(buf, "0\n");
 }
 
 static ssize_t debt_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
 {
-	int cpu = cpumask_first(cpu_online_mask);
-	struct aegis_cpu_data *d;
-	struct cpuidle_driver *drv;
-	struct cpuidle_device *dev;
-	int i, len = 0;
+	int cpu, i, len = 0;
 
-	if (cpu >= nr_cpu_ids)
-		return sysfs_emit(buf, "0\n");
+	for_each_online_cpu(cpu) {
+		struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
+		struct cpuidle_driver *drv;
+		struct aegis_cpu_data *d;
 
-	dev = per_cpu(cpuidle_devices, cpu);
-	if (!dev)
-		return sysfs_emit(buf, "0\n");
+		if (!dev)
+			continue;
+		drv = cpuidle_get_cpu_driver(dev);
+		if (!drv)
+			continue;
 
-	drv = cpuidle_get_cpu_driver(dev);
-	if (!drv)
-		return sysfs_emit(buf, "0\n");
+		d = per_cpu_ptr(&aegis_data, cpu);
+		len += sysfs_emit_at(buf, len, "cpu%d:", cpu);
+		for (i = 1; i < drv->state_count && i < CPUIDLE_STATE_MAX; i++)
+			len += sysfs_emit_at(buf, len, " state%u=%llu",
+					     i, (u64)d->debt[i] / 1000);
+		len += sysfs_emit_at(buf, len, "\n");
+	}
 
-	d = per_cpu_ptr(&aegis_data, cpu);
-
-	for (i = 1; i < drv->state_count && i < CPUIDLE_STATE_MAX; i++)
-		len += sysfs_emit_at(buf, len, "state%u: %llu%s",
-				     i, (u64)d->debt[i] / 1000,
-				     (i + 1 < drv->state_count && i + 1 < CPUIDLE_STATE_MAX) ? " " : "\n");
-	return len;
+	return len ? len : sysfs_emit(buf, "0\n");
 }
 
 static ssize_t headroom_show(struct kobject *kobj,
