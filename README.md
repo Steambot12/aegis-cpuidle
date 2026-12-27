@@ -1,18 +1,18 @@
 # AEGIS: Adaptive Energy-Gated Idle Subsystem (v0.3)
 
-[![Kernel](https://img.shields.io/badge/Kernel-GKI%205.10%2B-blue.svg)](https://android.googlesource.com/kernel/common/)
+[![Kernel](https://img.shields.io/badge/Kernel-GKI%205.10%20%7C%206.6-blue.svg)](https://android.googlesource.com/kernel/common/)
 [![Arch](https://img.shields.io/badge/Arch-ARM64%20%2F%20aarch64-green.svg)]()
-[![Rating](https://img.shields.io/badge/Governor%20Rating-25%20(Default)-orange.svg)]()
+[![Rating](https://img.shields.io/badge/Governor%20Rating-60%20(Default)-orange.svg)]()
 [![Standby Profile](https://img.shields.io/badge/Standby%20Profile-Deep%20Efficiency-brightgreen.svg)]()
 [![Release](https://img.shields.io/badge/Version-v0.3%20Stable-cyan.svg)](https://github.com/Steambot12/aegis-cpuidle)
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue.svg)](LICENSE)
 [![Author](https://img.shields.io/badge/Author-Steambot12-purple.svg)](https://github.com/Steambot12)
 
 <p align="center">
-  <img src="assets/banner_v0.2.png" alt="AEGIS CPUIDLE Banner" width="100%">
+  <img src="assets/banner_v0.3.png" alt="AEGIS CPUIDLE Banner" width="100%">
 </p>
 
-**AEGIS** (*Adaptive Energy-Gated Idle Subsystem*) is a deterministic, energy-ledger `cpuidle` governor engineered specifically for modern ARM64 multi-core mobile architectures (Android GKI 5.10+ / ACK 5.15+).
+**AEGIS** (*Adaptive Energy-Gated Idle Subsystem*) is a deterministic, energy-ledger `cpuidle` governor engineered specifically for modern ARM64 multi-core mobile architectures (Android GKI 5.10+ / ACK 5.15+ / 6.6+).
 
 Rather than relying on speculative runqueue load heuristics or historical duration averages that easily get derailed by background messaging daemons, AEGIS regulates hardware idle state transitions through an **adaptive energy ledger** paired with **utilization-aware idle gating**. By eliminating shallow WFI trapping, bounding state debt cleanly against thrashing, protecting active render bursts in warm-cache shallow states without forcing unnecessary periodic ticks, and safely managing the local scheduler tick, AEGIS ensures mobile SoCs spend maximum time in deep low-power sleep states, while returning to deep sleep in **less than 3 seconds** following push notifications or network bursts.
 
@@ -47,7 +47,8 @@ Under traditional governors like `menu` and `teo`:
 AEGIS v0.3 Stable builds on v0.2's bounded energy-ledger foundation with latency-compensated non-timer IRQ pattern detection, utilization-aware render protection, clean tick-stop alignment, and hardened ledger/sysfs behavior:
 
 * **Latency-Compensated Residency & Rolling IRQ Pattern Detector (`intervals[8]`):** Compensates `dev->last_residency_ns` by half of `exit_latency_ns` on early non-timer wakeups (matching TEO) so C4 power-collapse exit latency never masks short network/BT/audio IRQ wakeups as hits. Tracks an 8-sample rolling interval window plus a fast 2-hit `intercept_streak` burst-onset guard so online game packets, BT UART, audio DMA, and GPU fences stay in responsive shallow states instead of stalling in `TIMER_STOP` power collapse — while timer-driven wakeups record `U64_MAX`, flushing the window within 4 wakeups for immediate DeepSleep entry.
-* **Utilization-Aware Idle Gating (`>50%` Capacity):** Guards short (`<7 ms`) inter-frame sleeps on heavily utilized cores against deep `TIMER_STOP` / `>100 us` states, while on 2-state SoCs (WFI + core-PC) only dropping to WFI for ultra-short (`<3 ms`) bursts so cores still power-gate across 60/90/120 fps gaps instead of leaking WFI heat.
+* **Utilization-Aware Idle Gating (`37.5%` Big/Prime, `50%` LITTLE):** Guards short (`<7 ms`) inter-frame sleeps on heavily utilized cores against deep `TIMER_STOP` / `>100 us` states using a tighter `37.5%` (`cap * 3 / 8`) threshold on Big/Prime cores (`cap > 512`) so 120 fps GPU-fence ping-pongs avoid deep power-collapse exit stalls while keeping LITTLE cores at `50%`. On 2-state SoCs (WFI + core-PC), it only drops to WFI for ultra-short (`<3 ms`) bursts so cores still power-gate across 60/90/120 fps gaps instead of leaking WFI heat.
+* **Default Rating `60` & Linux 6.6 Support:** Raised governor rating to `60` so AEGIS is selected by default over `qcom-lpm` (`50`), `menu` (`20`), and `teo` (`19`). Dedicated v0.3 patches are provided for both Linux 5.10 (`cpu_subsys.dev_root` API) and Linux 6.6 (`bus_get_dev_root(&cpu_subsys)` API with matching `put_device()`).
 * **Hardened Standby Deep Affinity (`100 ms` / `2 s`):** Raises `AEGIS_LONG_SLEEP_NS` to `100 ms` (well above 30 Hz online game packet cadences of `33.3 ms`) and gates the `2 s` `deep_affinity` window on `!pattern_active` and `!utilized` so standby efficiency never interferes with active network traffic or bursts.
 * **TEO-Aligned Tick-Stop Contract:** Keeps `*stop_tick = false` when the predicted window (including active non-timer IRQ cadence) is shorter than `TICK_NSEC` (or polling), while stopping the tick immediately whenever truly idle (`window_ns >= TICK_NSEC`).
 * **Headroom-Scaled Debt Ceiling & Complete Recovery:** Replaces the fixed `1.5x` upper cap with `aegis_state_max_debt()` (`max(base + base * headroom / 1000, 1.5 * base)`), keeps `last_miss_ns` armed until `calm`, every `debt[i]`, and `intercept_streak` finish unwinding, skips ledger penalties on hardware-aborted entries (`measured == 0`), validates index bounds, and honors PM QoS via `cpuidle_governor_latency_req()`.
@@ -109,12 +110,12 @@ When a core wakes from genuine sustained standby sleep (`>= 100ms`), AEGIS arms 
 The telemetry below was recorded on an ARM64 Android GKI 5.10 platform under real-world screen-off standby conditions (background services active, Wi-Fi + 5G connected, push notification arriving at `t = 100s`):
 
 <p align="center">
-  <img src="assets/test_results_v0.2.png" alt="AEGIS Standby Telemetry Benchmark v0.2" width="100%">
+  <img src="assets/test_results_v0.3.png" alt="AEGIS Standby Telemetry Benchmark v0.3" width="100%">
 </p>
 
 ### Standby Telemetry Comparison
 
-| Metric | Menu Governor | TEO Governor | AEGIS v0.2 | Real-World Impact |
+| Metric | Menu Governor | TEO Governor | AEGIS v0.3 | Real-World Impact |
 | :--- | :---: | :---: | :---: | :---: |
 | **Standby Discharging Current** | High (~150mA avg, jittery) | Moderate (~105mA avg) | **Significantly Reduced** | **Substantial idle battery savings** |
 | **Deep Sleep Residency (C4)** | 13.0% | 25.4% | **88.5% – 93.1%** | **Cores stay in deep power collapse** |
@@ -151,19 +152,27 @@ Calmness Dynamics:
 
 ### Method A: Git Patch (Recommended)
 
-The patch series is structured sequentially for easy application:
+The patch series provides sequential updates for **Linux 5.10** and a standalone v0.3 patch for **Linux 6.6**:
 
-1. **`0001-cpuidle-aegis-v0.1.patch`**: Standalone introduction of AEGIS (`aegis.c`, `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/Makefile`) without touching board defconfigs.
-2. **`0002-cpuidle-aegis-v0.2.patch`**: Updated v0.2 revision (`aegis.c` bounded pay/debt `[1.0x, 1.5x]`, safe tick stop contract, 100ms recovery, 25ms standby affinity).
-3. **`0003-cpuidle-aegis-v0.3.patch`**: Updated v0.3 Stable revision (latency-compensated residency, 8-sample rolling non-timer IRQ pattern detector + 2-hit burst-onset guard, 100 ms `deep_affinity` gated on `!pattern_active`, utilization-aware 2-state SoC idle gating, TEO-aligned `*stop_tick`, headroom-scaled debt ceiling, full penalty recovery, aborted-entry guard, and per-online-CPU sysfs metrics).
+1. **`0001-cpuidle-aegis-v0.1.patch`**: Standalone introduction of AEGIS for Linux 5.10 (`aegis.c`, `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/Makefile`) without touching board defconfigs.
+2. **`0002-cpuidle-aegis-v0.2.patch`**: Updated v0.2 revision for Linux 5.10 (`aegis.c` bounded pay/debt `[1.0x, 1.5x]`, safe tick stop contract, 100ms recovery, 25ms standby affinity).
+3. **`0003-cpuidle-aegis-v0.3-5.10.patch`**: Updated v0.3 Stable revision for **Linux 5.10** (aligned with 6.6 tuning: `37.5%` Big/Prime busy threshold, `50%` LITTLE, `rating = 60`, latency-compensated residency, 8-sample rolling non-timer IRQ pattern detector + 2-hit burst-onset guard, 100 ms `deep_affinity` gated on `!pattern_active`, utilization-aware 2-state SoC idle gating, TEO-aligned `*stop_tick`, headroom-scaled debt ceiling, full penalty recovery, aborted-entry guard, and per-online-CPU sysfs metrics using the 5.10 `cpu_subsys.dev_root` API).
+4. **`0003-cpuidle-aegis-v0.3-6.6.patch`**: Standalone AEGIS v0.3 Stable patch for **Linux 6.6** (`aegis.c`, `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/Makefile`) adapted to `bus_get_dev_root(&cpu_subsys)` with matching `put_device()`, `37.5%` Big/Prime busy threshold, and `rating = 60`.
 
-Apply the patch series sequentially to your kernel source:
+#### Linux 5.10 (GKI 5.10)
 
 ```bash
 cd /path/to/kernel/common
 git am /path/to/aegis-cpuidle/patches/0001-cpuidle-aegis-v0.1.patch
 git am /path/to/aegis-cpuidle/patches/0002-cpuidle-aegis-v0.2.patch
-git am /path/to/aegis-cpuidle/patches/0003-cpuidle-aegis-v0.3.patch
+git am /path/to/aegis-cpuidle/patches/0003-cpuidle-aegis-v0.3-5.10.patch
+```
+
+#### Linux 6.6 (Android 15 / 6.6)
+
+```bash
+cd /path/to/kernel-6.6
+git am /path/to/aegis-cpuidle/patches/0003-cpuidle-aegis-v0.3-6.6.patch
 ```
 
 Then enable AEGIS in `arch/arm64/configs/gki_defconfig`:
@@ -205,7 +214,7 @@ CONFIG_CPU_IDLE_GOV_AEGIS=y
    CONFIG_CMDLINE="...... cpuidle.governor=aegis"
    CONFIG_CPU_IDLE_GOV_AEGIS=y
    ```
-   *Note: Ensure `drivers/cpuidle/governor.c` registers `__setup("cpuidle.governor=", ...)` (with `=`) so the boot cmdline token matches cleanly alongside AEGIS's default rating of `25` (`menu`: 20, `teo`: 19).*
+   *Note: Ensure `drivers/cpuidle/governor.c` registers `__setup("cpuidle.governor=", ...)` (with `=`) so the boot cmdline token matches cleanly alongside AEGIS's default rating of `60` (`qcom-lpm`: 50, `menu`: 20, `teo`: 19).*
 
 ---
 
@@ -238,4 +247,4 @@ AEGIS is architecture-agnostic across ARM64 platforms supporting standard Linux 
 
 * **Author:** Steambot12
 * **License:** [GPL-2.0](LICENSE)
-* **Kernel Compatibility:** Linux 5.10.y (Android GKI 5.10) / 5.15.y / 6.1.y
+* **Kernel Compatibility:** Linux 5.10.y (Android GKI 5.10) / 5.15.y / 6.1.y / 6.6.y (Android 15 GKI 6.6)
