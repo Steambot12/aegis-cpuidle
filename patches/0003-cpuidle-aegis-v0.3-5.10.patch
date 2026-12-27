@@ -1,51 +1,31 @@
-From 61d485a659aff4c3c9bd2a3c3357df54b2dbd4d6 Mon Sep 17 00:00:00 2001
 From: Steambot12 <wilfridus.it@gmail.com>
-Date: Thu, 17 Dec 2026 05:56:03 +0000
-Subject: [PATCH] cpuidle: aegis: update to v0.3
+Date: Sun, 27 Dec 2026 05:53:00 +0000
+Subject: [PATCH] cpuidle: aegis: update to v0.3 (Linux 5.10)
 
-Update AEGIS energy-ledger cpuidle governor to v0.3 Stable, combining
-standby deep-sleep efficiency with adaptive online-network/IRQ and active
-render-burst latency protection:
+Update AEGIS energy-ledger cpuidle governor to v0.3 Stable for Linux 5.10,
+combining standby deep-sleep efficiency with adaptive online-network/IRQ and
+active render-burst latency protection, aligned with the 6.6 tuning:
 
-- Latency-compensated residency & rolling IRQ pattern detector:
-  * Compensate dev->last_residency_ns by half of exit_latency_ns on early
-    non-timer wakeups (matching TEO) so C4 power-collapse exit latency
-    never masks short hardware IRQ wakeups as hits.
-  * Track an 8-sample rolling interval window (intervals[8], initialized
-    to U64_MAX) plus a 2-hit burst-onset intercept_streak guard; when the
-    majority of recent wakeups are early non-timer IRQs (Wi-Fi/RmNet/IPA
-    packets, BT UART, audio DMA, GPU fences), bound window_ns to avg_ns
-    so active bursts stay in responsive shallow states instead of stalling
-    in TIMER_STOP power-collapse.
-  * Timer-driven and safety-net wakeups record U64_MAX, flushing the
-    window within 4 wakeups so idle/standby cores drop straight back into
-    DeepSleep.
-- Utilization-aware idle gating & 2-state SoC protection:
-  * Guard short (<7 ms) inter-frame sleeps on heavily loaded CPUs (>50%
-    capacity) against deep TIMER_STOP / >100 us states, while keeping
-    2-state SoCs (WFI + core-PC) from leaking WFI heat on >=3 ms gaps.
-- Hardened Standby Deep Affinity & tick-stop contract:
-  * Raise AEGIS_LONG_SLEEP_NS to 100 ms (above 30 Hz online game packet
-    cadences) and gate the 2 s deep_affinity window on !pattern_active and
-    !utilized so standby affinity never interferes with active network
-    traffic.
-  * Keep *stop_tick = false when window_ns < TICK_NSEC (or polling) and
-    stop the tick immediately when truly idle (window_ns >= TICK_NSEC).
-- Energy-ledger hardening & sysfs visibility:
-  * Scale per-state debt ceiling cleanly with headroom_millths via
-    aegis_state_max_debt(), keep decay penalties armed until calm, debt,
-    and intercept_streak all unwind, skip penalties on hardware-aborted
-    entries (measured == 0), validate index bounds, honor PM QoS via
-    cpuidle_governor_latency_req(), and expose per-online-CPU calm/debt
-    breakdowns in sysfs.
+- Latency-compensated residency & rolling IRQ pattern detector (8-sample
+  intervals[8] + 2-hit intercept_streak guard).
+- Utilization-aware idle gating: 37.5% (cap * 3 / 8) busy threshold on
+  Big/Prime cores (cap > 512) and 50% on LITTLE cores for short (<7 ms)
+  inter-frame gaps; 2-state SoC WFI guard (<3 ms).
+- Softirq fast-bail, safe state-0/usable-state fallback helpers, and
+  100 ms deep_affinity threshold (2 s window) so 30 Hz online ticks do
+  not latch it.
+- Global headroom_permil sysfs attribute (default 500) and 1.50x debt
+  floor.
+- Governor rating raised to 60 so AEGIS wins over qcom-lpm (50), menu
+  (20), and teo (19).
+- Retains Linux 5.10 cpu_subsys.dev_root sysfs registration API.
 
-Signed-off-by: Steambot12 <wilfridus.it@gmail.com>
 ---
- drivers/cpuidle/governors/aegis.c | 517 ++++++++++++++++++++++--------
- 1 file changed, 391 insertions(+), 126 deletions(-)
+ drivers/cpuidle/governors/aegis.c | 561 +++++++++++++++++++++++++++++---------
+ 1 file changed, 431 insertions(+), 130 deletions(-)
 
 diff --git a/drivers/cpuidle/governors/aegis.c b/drivers/cpuidle/governors/aegis.c
-index b10da900a2f95..c4678935456d6 100644
+index b10da900a2f9..96fb6fbbd236 100644
 --- a/drivers/cpuidle/governors/aegis.c
 +++ b/drivers/cpuidle/governors/aegis.c
 @@ -1,10 +1,11 @@
@@ -62,7 +42,11 @@ index b10da900a2f95..c4678935456d6 100644
   * Integer math, Q12.20 fixed-point; select & reflect run IRQ-disabled.
   */
  
-@@ -17,20 +18,25 @@
+@@ -14,23 +15,29 @@
+ #include <linux/cpuidle.h>
+ #include <linux/cpumask.h>
+ #include <linux/device.h>
++#include <linux/interrupt.h>
  #include <linux/kernel.h>
  #include <linux/kobject.h>
  #include <linux/ktime.h>
@@ -92,7 +76,7 @@ index b10da900a2f95..c4678935456d6 100644
  #define AEGIS_DEBT_GROW_SHIFT		2
  #define AEGIS_DEAD_SHIFT		2
  #define AEGIS_CALM_UP_SHIFT		2
-@@ -40,8 +46,12 @@
+@@ -40,8 +47,12 @@
  
  #define AEGIS_COLD_CALM			AEGIS_ONE
  #define AEGIS_RECOVERY_TIME_NS		(100ULL * NSEC_PER_MSEC)
@@ -107,7 +91,7 @@ index b10da900a2f95..c4678935456d6 100644
  
  struct aegis_stats {
  	u64	selects;
-@@ -54,17 +64,32 @@ struct aegis_stats {
+@@ -54,17 +65,32 @@ struct aegis_stats {
  
  struct aegis_cpu_data {
  	s64	debt[CPUIDLE_STATE_MAX];
@@ -142,7 +126,7 @@ index b10da900a2f95..c4678935456d6 100644
  
  static void aegis_reset_ledger(struct aegis_cpu_data *d,
  			       struct cpuidle_driver *drv)
-@@ -74,10 +99,18 @@ static void aegis_reset_ledger(struct aegis_cpu_data *d,
+@@ -74,10 +100,18 @@ static void aegis_reset_ledger(struct aegis_cpu_data *d,
  	for (i = 1; i < drv->state_count && i < CPUIDLE_STATE_MAX; i++)
  		d->debt[i] = drv->states[i].target_residency_ns;
  
@@ -162,7 +146,7 @@ index b10da900a2f95..c4678935456d6 100644
  	d->deep_affinity = false;
  }
  
-@@ -85,32 +118,87 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
+@@ -85,32 +119,106 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
  				  struct cpuidle_driver *drv,
  				  u64 now_ns)
  {
@@ -215,9 +199,28 @@ index b10da900a2f95..c4678935456d6 100644
 +
 +static bool aegis_cpu_is_utilized(int cpu)
 +{
-+	unsigned long thresh = arch_scale_cpu_capacity(cpu) >> 1;
++	unsigned long cap = arch_scale_cpu_capacity(cpu);
++	/*
++	 * Protect Big/Prime render cores (cap > 512) at 37.5% utilization so
++	 * 120fps GPU-fence ping-pongs avoid deep GOLD_OFF exit stalls while
++	 * keeping LITTLE cores at 50%.
++	 */
++	unsigned long thresh = cap > 512 ? (cap * 3) >> 3 : cap >> 1;
 +
 +	return thresh ? sched_cpu_util(cpu) > thresh : false;
++}
++
++static int aegis_first_usable_state(struct cpuidle_driver *drv,
++				    struct cpuidle_device *dev)
++{
++	int i;
++
++	for (i = 0; i < drv->state_count && i < CPUIDLE_STATE_MAX; i++) {
++		if (!dev->states_usage[i].disable &&
++		    !(drv->states[i].flags & CPUIDLE_FLAG_UNUSABLE))
++			return i;
++	}
++	return 0;
 +}
 +
 +static bool aegis_state_usable(struct cpuidle_driver *drv,
@@ -253,25 +256,30 @@ index b10da900a2f95..c4678935456d6 100644
 +		if (st->target_residency_ns <= max_residency_ns)
 +			return i;
 +	}
-+	return 0;
++	return aegis_first_usable_state(drv, dev);
  }
  
  static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
-@@ -120,22 +208,24 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+@@ -120,42 +228,104 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
  	ktime_t delta_tick;
  	s64 headroom, charge_scale, pay;
  	s64 window_s64;
 -	u64 window_ns, now_ns;
+-	int i, idx = 0;
 +	u64 window_ns, timer_ns, now_ns, short_sum = 0;
- 	int i, idx = 0;
++	int i, first_idx, idx;
 +	unsigned int headroom_millths, short_cnt = 0;
  	s64 latency_req;
 -	bool in_deep_affinity;
 +	bool in_deep_affinity, utilized, pattern_active = false;
++
++	first_idx = aegis_first_usable_state(drv, dev);
++	idx = first_idx;
  
  	if (unlikely(!d->initialized || drv->state_count <= 1)) {
  		*stop_tick = false;
- 		return 0;
+-		return 0;
++		return first_idx;
  	}
  
 -	if (unlikely(d->reset_pending)) {
@@ -286,19 +294,24 @@ index b10da900a2f95..c4678935456d6 100644
 +	d->select_time_ns = now_ns;
  	aegis_decay_penalties(d, drv, now_ns);
  
++	if (unlikely(local_softirq_pending())) {
++		*stop_tick = false;
++		d->last_timer_ns = 0;
++		d->stats.wfi_settle++;
++		d->stats.selects++;
++		return first_idx;
++	}
++
  	latency_req = cpuidle_governor_latency_req(dev->cpu);
-@@ -144,18 +234,67 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 	if (latency_req < 0)
+ 		latency_req = PM_QOS_LATENCY_ANY_NS;
  
  	window_s64 = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
  	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
 +	timer_ns = window_ns;
 +	d->last_timer_ns = timer_ns;
 +	utilized = aegis_cpu_is_utilized(dev->cpu);
- 
--	in_deep_affinity = d->deep_affinity &&
--			   (now_ns - d->last_wake_ns < AEGIS_DEEP_AFFINITY_NS);
--	if (!in_deep_affinity && d->deep_affinity &&
--	    (now_ns - d->last_wake_ns >= AEGIS_DEEP_AFFINITY_NS))
++
 +	/*
 +	 * Rolling non-timer wakeup pattern detector: if the majority of the
 +	 * last AEGIS_INTERVALS wakeups were non-timer IRQs shorter than the
@@ -311,7 +324,11 @@ index b10da900a2f95..c4678935456d6 100644
 +	 */
 +	for (i = 0; i < AEGIS_INTERVALS; i++) {
 +		u64 val = d->intervals[i];
-+
+ 
+-	in_deep_affinity = d->deep_affinity &&
+-			   (now_ns - d->last_wake_ns < AEGIS_DEEP_AFFINITY_NS);
+-	if (!in_deep_affinity && d->deep_affinity &&
+-	    (now_ns - d->last_wake_ns >= AEGIS_DEEP_AFFINITY_NS))
 +		if (val >= window_ns)
 +			continue;
 +		short_cnt++;
@@ -323,7 +340,7 @@ index b10da900a2f95..c4678935456d6 100644
 +		if (avg_ns < window_ns)
 +			window_ns = avg_ns;
 +		pattern_active = true;
- 		d->deep_affinity = false;
++		d->deep_affinity = false;
 +	}
 +
 +	/*
@@ -338,8 +355,8 @@ index b10da900a2f95..c4678935456d6 100644
 +	}
 +
 +	if (utilized && min(timer_ns, window_ns) < AEGIS_UTIL_SHORT_GAP_NS)
-+		d->deep_affinity = false;
-+
+ 		d->deep_affinity = false;
+ 
 +	in_deep_affinity = !utilized &&
 +			   !pattern_active &&
 +			   d->intercept_streak < AEGIS_INTERCEPT_STREAK_THRESH &&
@@ -350,7 +367,7 @@ index b10da900a2f95..c4678935456d6 100644
 +		d->deep_affinity = false;
 +
 +	headroom_millths = (unsigned int)atomic_read(&aegis_headroom_millths);
- 
++
  	if (in_deep_affinity) {
  		charge_scale = AEGIS_ONE;
  		d->stats.deep_affinity++;
@@ -360,7 +377,7 @@ index b10da900a2f95..c4678935456d6 100644
  		charge_scale = AEGIS_ONE +
  			      (((s64)headroom * (AEGIS_ONE - (s64)d->calm)) >>
  			       AEGIS_SHIFT);
-@@ -165,13 +304,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+@@ -165,13 +335,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
  	for (i = min_t(int, drv->state_count - 1, CPUIDLE_STATE_MAX - 1); i >= 1; i--) {
  		const struct cpuidle_state *st = &drv->states[i];
  
@@ -375,7 +392,7 @@ index b10da900a2f95..c4678935456d6 100644
  			continue;
  
  		if (in_deep_affinity) {
-@@ -179,7 +312,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+@@ -179,7 +343,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
  		} else {
  			pay = ((s64)d->debt[i] * charge_scale) >> AEGIS_SHIFT;
  			pay = clamp_t(s64, pay, (s64)st->target_residency_ns,
@@ -384,7 +401,7 @@ index b10da900a2f95..c4678935456d6 100644
  		}
  
  		if ((s64)window_ns < pay)
-@@ -190,28 +323,41 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+@@ -190,31 +354,44 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
  	}
  
  	/*
@@ -406,7 +423,7 @@ index b10da900a2f95..c4678935456d6 100644
 +		int shallower = aegis_find_shallower_state(drv, dev, idx, span_ns,
 +							   latency_req, true);
 +
-+		if (shallower > 0 ||
++		if (shallower > first_idx ||
 +		    min(timer_ns, window_ns) < AEGIS_UTIL_WFI_GAP_NS)
 +			idx = shallower;
 +	}
@@ -444,8 +461,29 @@ index b10da900a2f95..c4678935456d6 100644
 +							 latency_req, false);
  	}
  
- 	if (!idx)
-@@ -229,62 +375,186 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
+-	if (!idx)
++	if (idx <= first_idx)
+ 		d->stats.wfi_settle++;
+ 	else if (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP)
+ 		d->stats.deep_entries++;
+@@ -223,68 +400,197 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 	return idx;
+ }
+ 
++/* Asymmetric fast-attack on tightening IRQ cadences with 3:1 upward smoothing */
++static inline void aegis_update_irq_span(struct aegis_cpu_data *d, u64 eff_ns)
++{
++	if (!d->irq_span_ns)
++		d->irq_span_ns = eff_ns;
++	else if (eff_ns <= d->irq_span_ns)
++		d->irq_span_ns = (d->irq_span_ns + eff_ns) >> 1;
++	else
++		d->irq_span_ns = (d->irq_span_ns * 3 + eff_ns) >> 2;
++}
++
+ static void aegis_reflect(struct cpuidle_device *dev, int index)
+ {
+ 	struct aegis_cpu_data *d = this_cpu_ptr(&aegis_data);
  	struct cpuidle_driver *drv = cpuidle_get_cpu_driver(dev);
  	s64 debt, lo, hi, next;
  	u64 measured = dev->last_residency_ns;
@@ -520,13 +558,12 @@ index b10da900a2f95..c4678935456d6 100644
 +			if (d->intercept_streak < AEGIS_INTERCEPT_STREAK_THRESH)
 +				d->irq_span_ns = 0;
 +		} else if (!got_tick && !on_time && drv->state_count > 1) {
-+			if (eff_ns < drv->states[1].target_residency_ns) {
++			if (d->last_timer_ns >= drv->states[1].target_residency_ns &&
++			    eff_ns < drv->states[1].target_residency_ns) {
 +				/* Short non-timer IRQ stream is active */
 +				if (d->intercept_streak < 8)
 +					d->intercept_streak++;
-+				d->irq_span_ns = d->irq_span_ns ?
-+					((d->irq_span_ns * 3 + eff_ns) >> 2) :
-+					eff_ns;
++				aegis_update_irq_span(d, eff_ns);
 +				d->last_miss_ns = now_ns;
 +			} else if (d->intercept_streak > 0) {
 +				/* Normal wakeup or sleep past State 1: unwind WFI clamp */
@@ -600,9 +637,7 @@ index b10da900a2f95..c4678935456d6 100644
 +			d->deep_affinity = false;
 +			if (d->intercept_streak < 4)
 +				d->intercept_streak++;
-+			d->irq_span_ns = d->irq_span_ns ?
-+				((d->irq_span_ns * 3 + eff_ns) >> 2) :
-+				eff_ns;
++			aegis_update_irq_span(d, eff_ns);
 +			d->last_miss_ns = now_ns;
 +		} else if (d->intercept_streak > 0) {
 +			if (!got_tick && !on_time &&
@@ -610,9 +645,7 @@ index b10da900a2f95..c4678935456d6 100644
 +			    d->last_timer_ns &&
 +			    eff_ns < (d->last_timer_ns >> 1) &&
 +			    eff_ns < drv->states[index + 1].target_residency_ns) {
-+				d->irq_span_ns = d->irq_span_ns ?
-+					((d->irq_span_ns * 3 + eff_ns) >> 2) :
-+					eff_ns;
++				aegis_update_irq_span(d, eff_ns);
 +				d->last_miss_ns = now_ns;
 +			} else {
 +				d->intercept_streak--;
@@ -629,8 +662,7 @@ index b10da900a2f95..c4678935456d6 100644
 +		if (!got_tick && !on_time && d->last_timer_ns >= (u64)lo) {
 +			if (d->intercept_streak < 8)
 +				d->intercept_streak++;
-+			d->irq_span_ns = d->irq_span_ns ?
-+				((d->irq_span_ns * 3 + eff_ns) >> 2) : eff_ns;
++			aegis_update_irq_span(d, eff_ns);
 +		}
 +
  		d->last_miss_ns = now_ns;
@@ -659,7 +691,7 @@ index b10da900a2f95..c4678935456d6 100644
  	}
  }
  
-@@ -293,11 +563,9 @@ static int aegis_enable_device(struct cpuidle_driver *drv,
+@@ -293,11 +599,9 @@ static int aegis_enable_device(struct cpuidle_driver *drv,
  {
  	struct aegis_cpu_data *d = per_cpu_ptr(&aegis_data, dev->cpu);
  	struct aegis_stats stats = d->stats;
@@ -671,7 +703,7 @@ index b10da900a2f95..c4678935456d6 100644
  
  	aegis_reset_ledger(d, drv);
  	d->initialized = true;
-@@ -321,12 +589,12 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -321,12 +625,12 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
  		const struct aegis_stats *c =
  			&per_cpu_ptr(&aegis_data, cpu)->stats;
  
@@ -690,7 +722,7 @@ index b10da900a2f95..c4678935456d6 100644
  	}
  
  	len += sysfs_emit_at(buf, len, "selects: %llu\n", s.selects);
-@@ -346,55 +614,54 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -346,55 +650,54 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
  static ssize_t calm_show(struct kobject *kobj, struct kobj_attribute *attr,
  			 char *buf)
  {
@@ -721,9 +753,13 @@ index b10da900a2f95..c4678935456d6 100644
 -	struct cpuidle_driver *drv;
 -	struct cpuidle_device *dev;
 -	int i, len = 0;
+-
+-	if (cpu >= nr_cpu_ids)
+-		return sysfs_emit(buf, "0\n");
 +	int cpu, i, len = 0;
  
--	if (cpu >= nr_cpu_ids)
+-	dev = per_cpu(cpuidle_devices, cpu);
+-	if (!dev)
 -		return sysfs_emit(buf, "0\n");
 +	cpus_read_lock();
 +	mutex_lock(&cpuidle_lock);
@@ -732,10 +768,6 @@ index b10da900a2f95..c4678935456d6 100644
 +		struct cpuidle_driver *drv;
 +		struct aegis_cpu_data *d;
  
--	dev = per_cpu(cpuidle_devices, cpu);
--	if (!dev)
--		return sysfs_emit(buf, "0\n");
--
 -	drv = cpuidle_get_cpu_driver(dev);
 -	if (!drv)
 -		return sysfs_emit(buf, "0\n");
@@ -777,7 +809,7 @@ index b10da900a2f95..c4678935456d6 100644
  }
  
  static ssize_t headroom_store(struct kobject *kobj,
-@@ -402,13 +669,11 @@ static ssize_t headroom_store(struct kobject *kobj,
+@@ -402,13 +705,11 @@ static ssize_t headroom_store(struct kobject *kobj,
  			      const char *buf, size_t count)
  {
  	unsigned int val;
@@ -792,7 +824,7 @@ index b10da900a2f95..c4678935456d6 100644
  
  	return count;
  }
-@@ -422,7 +687,7 @@ static ssize_t reset_store(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -422,7 +723,7 @@ static ssize_t reset_store(struct kobject *kobj, struct kobj_attribute *attr,
  		return -EINVAL;
  
  	for_each_possible_cpu(cpu)
@@ -801,6 +833,14 @@ index b10da900a2f95..c4678935456d6 100644
  
  	return count;
  }
+@@ -449,7 +750,7 @@ static struct kobject *aegis_kobj;
+ 
+ static struct cpuidle_governor aegis_governor = {
+ 	.name	= "aegis",
+-	.rating	= 25,
++	.rating	= 60,
+ 	.enable	= aegis_enable_device,
+ 	.select	= aegis_select,
+ 	.reflect = aegis_reflect,
 -- 
 2.43.0
-
